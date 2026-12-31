@@ -1,0 +1,45 @@
+name: Delegrant
+description: Find AI agents whose owner has left, or whose powers the owner never accepted
+author: Soumya Sagiri
+branding:
+  icon: user-check
+  color: green
+inputs:
+  path:
+    description: Folder to check
+    default: "."
+  people:
+    description: CSV file with person,status (active or left)
+    default: ""
+  inactive-days:
+    description: Warn when an owner has not committed for this many days. 0 turns it off
+    default: "90"
+  fail-on:
+    description: error, warning or never
+    default: error
+  sarif:
+    description: Also write a SARIF file here
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - shell: bash
+      run: |
+        python -m venv "$RUNNER_TEMP/delegrant"
+        "$RUNNER_TEMP/delegrant/bin/pip" install --quiet --disable-pip-version-check "$GITHUB_ACTION_PATH"
+    - shell: bash
+      env:
+        DG_PATH: ${{ inputs.path }}
+        DG_PEOPLE: ${{ inputs.people }}
+        DG_DAYS: ${{ inputs.inactive-days }}
+        DG_FAIL: ${{ inputs.fail-on }}
+        DG_SARIF: ${{ inputs.sarif }}
+      run: |
+        args=(scan "$DG_PATH" --format github --inactive-days "$DG_DAYS" --fail-on "$DG_FAIL")
+        if [ -n "$DG_PEOPLE" ]; then args+=(--people "$DG_PEOPLE"); fi
+        if [ -n "$DG_SARIF" ]; then args+=(--sarif "$DG_SARIF"); fi
+        if [ -n "$GITHUB_BASE_REF" ]; then args+=(--base "origin/$GITHUB_BASE_REF"); fi
+        "$RUNNER_TEMP/delegrant/bin/delegrant" "${args[@]}"
