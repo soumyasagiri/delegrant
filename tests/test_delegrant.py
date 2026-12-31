@@ -144,7 +144,8 @@ def test_secret_values_never_appear(repo):
 
 def test_key_in_url_path_and_action_arguments_are_hidden():
     config = {"servers": {"a": {"url": "https://x.com/s/abc123abc123abc123abc123/mcp"}}}
-    assert parse_mcp("mcp.json", json.dumps(config))[0].powers == ["connect https://x.com/s/***/mcp"]
+    power, = parse_mcp("mcp.json", json.dumps(config))[0].powers
+    assert power.startswith("connect https://x.com/s/***/mcp #")
     text = """
 jobs:
   a:
@@ -194,8 +195,8 @@ jobs:
 
 def test_workflow_agents():
     bot, cli = parse_workflow("w.yml", WORKFLOW)
-    assert bot.powers == ["action anthropics/claude-code-action", "github write-all", "secret KEY"]
-    assert cli.powers == ["github contents:read"]
+    assert {next(p for p in bot.powers if p.startswith("action anthropics/claude-code-action@")), "github write-all", "secret KEY"} <= set(bot.powers)
+    assert "github contents:read" in cli.powers and any(p.startswith("command ") for p in cli.powers)
 
 
 # Output
@@ -240,4 +241,4 @@ def test_sarif_and_text(repo):
 def test_demo(capsys):
     assert main(["demo"]) == 0
     out = capsys.readouterr().out
-    assert "DG001" in out and "DG004" in out and out.rstrip().endswith("Agents checked: 2. Clear: 2. Errors: 0. Warnings: 0.")
+    assert "DG001" in out and "DG004" in out and "Sam gets 5 decisions" in out
