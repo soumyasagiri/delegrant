@@ -2,7 +2,7 @@
 
 **Find the AI agents in your repository whose owner has left.**
 
-People leave. Their AI agents keep running, with the same keys and the same powers. Delegrant lists every agent in a repository, shows what each can do, and fails the build when nobody responsible has accepted it.
+People leave. Their AI agents keep running, with the same keys and the same powers. Delegrant lists every agent in a repository and shows what each can do. It warns when nobody has accepted an agent. It fails the build when the owner has left, the agent's powers have changed, or a new owner never accepted.
 
 ## Try it in 10 seconds
 
@@ -98,7 +98,7 @@ A list of who has left is personal data. Do not commit it to a public repository
 ## What it cannot do
 
 - **Prove who ran `accept`.** Anyone who can commit can run it. Add `.delegrant.yml` and `.github/workflows/` to `CODEOWNERS` and require review, so an owner has to approve their own entry.
-- **Switch an agent off.** It reports and fails the build. Removing keys is up to you.
+- **Switch an agent off.** It reports problems and can fail the build. Removing keys is up to you.
 - **See agents that are not in the repository**, such as ones set up in a web console.
 - **Know every power.** It reads what the files declare, not what a server really does.
 
