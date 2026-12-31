@@ -1,0 +1,18 @@
+# Copy to .github/workflows/delegrant.yml
+name: Delegrant
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"   # every Monday, because people leave without a commit
+permissions:
+  contents: read
+jobs:
+  agent-owners:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed to see who is still active
+      - uses: soumyasagiri/delegrant@v0.1.0
