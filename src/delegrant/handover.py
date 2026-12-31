@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-from .check import accept, last_changed_by, load_record, norm, same_person
+from .check import accept, decline, last_changed_by, load_record, norm, same_person
 from .discover import Agent, discover
 
 SAFE = re.compile(r"^(tool (Read|Grep|Glob|LS|NotebookRead)(\(.*\))?|github [\w-]+:read|github read-all|"
@@ -68,9 +68,12 @@ def plan(root: Path, leaver: str, people: dict | None = None) -> list[Group]:
     changed = last_changed_by(root)
     mine = []
     for agent in discover(root)[0]:
-        owner = (record.get(agent.id) or {}).get("owner")
+        entry = record.get(agent.id) or {}
+        owner = entry.get("owner") or entry.get("last_owner")
         if owner:
-            if norm(owner) in names:
+            who = (people or {}).get(norm(owner))
+            kept = who and who[1] == "moved" and str(entry.get("accepted_on", "")) >= who[2]   # accepted in the new role
+            if norm(owner) in names and not kept:
                 mine.append(agent)
         elif names & {norm(x) for x in changed.get(agent.path, ())}:
             mine.append(agent)
@@ -83,14 +86,23 @@ def plan(root: Path, leaver: str, people: dict | None = None) -> list[Group]:
                                          -len(g.risks), g.agents[0].id))
 
 
-def accept_groups(root: Path, groups: list[Group], ids: list[str], owner: str, today: str,
-                  until: str | None = None) -> list[Agent]:
+def _agents(groups: list[Group], ids: list[str]) -> list[str]:
     known = {g.id: g for g in groups}
     missing = [i for i in ids if i not in known]
     if missing:
         raise ValueError(f"no decision {', '.join(missing)}. The agents may have changed since you looked; "
                          "run the handover again and read the new list.")
-    return accept(root, [a.id for i in ids for a in known[i].agents], owner, today, until)
+    return [a.id for i in ids for a in known[i].agents]
+
+
+def decline_groups(root: Path, groups: list[Group], ids: list[str], person: str, reason: str, today: str,
+                   people: dict | None = None) -> list[tuple[str, str]]:
+    return decline(root, _agents(groups, ids), person, reason, today, people)
+
+
+def accept_groups(root: Path, groups: list[Group], ids: list[str], owner: str, today: str,
+                  until: str | None = None, without: list[str] = (), reason: str = "") -> list[Agent]:
+    return accept(root, _agents(groups, ids), owner, today, until, without, reason)
 
 
 KEY = re.compile(r"^(secret|env|headers) (?:written in env )?(.*(?:token|key|secret|passw|cred|auth).*)$|^(secret) (.+)$", re.I)
@@ -121,7 +133,7 @@ def keys_report(groups: list[Group], leaver: str) -> str:
     return "\n".join(lines + ["", "Lines marked possible may hold a key; check them. Keys not named in this repository are not listed."])
 
 
-def report(groups: list[Group], leaver: str, show: int = 5) -> str:
+def report(groups: list[Group], leaver: str, show: int = 5, record: dict | None = None) -> str:
     total = sum(len(g.agents) for g in groups)
     if not total:
         return f"No agents found for {leaver}. Check the spelling, or give their other names with --people."
@@ -134,6 +146,9 @@ def report(groups: list[Group], leaver: str, show: int = 5) -> str:
             lines.append(f"    {agent.id}")
         if len(group.agents) > show:
             lines.append(f"    and {len(group.agents) - show} more (use --all to list them)")
+        said = Counter((d.get("by"), d.get("reason")) for a in group.agents
+                       for d in ((record or {}).get(a.id) or {}).get("declined") or [])
+        lines += [f"  {who} declined {count}: {why}" for (who, why), count in said.most_common(5)]
         lines.append("  What they hold:")
         for power, count in group.powers:
             rare = "   <- unusual" if len(group.agents) >= 5 and count == 1 else ""

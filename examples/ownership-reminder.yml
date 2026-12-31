@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Soumya Sagiri
+# SPDX-License-Identifier: Apache-2.0
+# Copy to .github/workflows/. Every Monday it lists the agents that still need an owner in one GitHub issue.
+# Use it in a private repository: the issue names people.
+name: Agents that need an owner
+on:
+  schedule: [{cron: "23 15 * * 1"}]
+  workflow_dispatch:
+permissions: {contents: read, issues: write}
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install git+https://github.com/soumyasagiri/delegrant@v0.3.0
+      # Replace this step with your own export from your identity system or HR. Columns: person,status,aliases,since
+      - run: cp people.csv /tmp/people.csv
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: Agents that need an owner
+        run: |
+          set -euo pipefail
+          if delegrant status --people /tmp/people.csv --format markdown --check > status.md; then exit 0; else code=$?; fi
+          if [ "$code" -ne 1 ]; then exit "$code"; fi
+          number=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then gh issue comment "$number" --body-file status.md
+          else gh issue create --title "$TITLE" --body-file status.md; fi

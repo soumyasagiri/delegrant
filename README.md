@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: soumyasagiri/delegrant@v0.2.0
+      - uses: soumyasagiri/delegrant@v0.3.0
 ```
 
 The first run only warns, so it will not break your build. The weekly run matters: people leave without making a commit.
@@ -75,6 +75,18 @@ delegrant handover maya --to deputy --accept ID --until 2027-01-08   # a deputy,
 A decision covers only the agents and powers that were shown. If one changes, its number changes too, and the old number is refused.
 
 **Replace the keys first.** Accepting an agent does not cancel a key the leaver may have copied. Give new keys only to agents the new owner accepts, and delete the keys nobody claims. Where you can, use short-lived tokens that the platform issues to the workload, so there is less to replace next time.
+
+### If the new owner says no
+
+```bash
+delegrant decline .claude/agents/pay.md --owner sam --reason "Payments belong to finance" --people people.csv
+delegrant accept .claude/agents/pay.md --owner sam --without "tool pay_invoice" --reason "Payments belong to finance"
+delegrant status --people people.csv        # accepted, refused, waiting, and for how long
+```
+
+The first refuses the agent. The second refuses one power and accepts the rest; the check fails until that power is removed. In a workflow, removing a power can change other recorded parts too, and then the owner accepts once more. Both record who, when, and why. [`examples/ownership-reminder.yml`](examples/ownership-reminder.yml) lists what is still waiting in a GitHub issue every week.
+
+[**Real situations**](USE_CASES.md) shows what each choice does, technically and for the business, with sources.
 
 ## Kubernetes
 
@@ -111,7 +123,7 @@ If a command seems to hold a secret, the agent is left out of the policy and its
 
 | Rule | Level | Meaning |
 |---|---|---|
-| DG001 | error | The owner has left |
+| DG001 | error | The owner has left or changed role |
 | DG002 | warning | Nobody has accepted this agent |
 | DG003 | error | The agent's powers changed after the owner accepted them |
 | DG004 | error | The owner was changed, but the new owner never accepted |
@@ -119,6 +131,7 @@ If a command seems to hold a secret, the agent is left out of the policy and its
 | DG006 | warning | This pull request changes who accepted an agent |
 | DG007 | warning | A file may hold an agent but could not be checked. |
 | DG008 | error | A temporary acceptance has run out |
+| DG011 | error | Someone was asked to take over and refused, and nobody else has accepted |
 | DG010 | error | An accepted agent can no longer be found. If you removed it, run `delegrant forget` |
 | DG009 | warning | Someone other than the owner recorded the acceptance |
 
@@ -129,10 +142,12 @@ It finds MCP (Model Context Protocol) servers in `.mcp.json` and `mcp.json`, age
 Delegrant can only be sure someone left if you tell it. Pass a CSV file:
 
 ```csv
-person,status,aliases
-maya,left,maya@example.com
-sam,active,sam@example.com
+person,status,aliases,since
+maya,left,maya@example.com,2026-12-15
+sam,active,sam@example.com,
 ```
+
+Use `moved` for someone who changed role; `since` is then required. For someone who left, `since` is optional; with it, `status` counts the days that the agents they had accepted have been without an owner. A date in the future takes effect on that day.
 
 ```bash
 delegrant scan --people people.csv
@@ -149,7 +164,7 @@ A list of who has left is personal data. Do not commit it to a public repository
 
 ## What it cannot do
 
-- **Prove who ran `accept`.** Anyone who can commit can run it. Add `.delegrant.yml` and `.github/workflows/` to `CODEOWNERS` and require review, so an owner has to approve their own entry. For Kubernetes, `--strict` counts an acceptance only if its owner is the author of the commit. Git author names can be faked, so also require signed commits.
+- **Prove who ran `accept` or `decline`.** Anyone who can commit can run them. Add `.delegrant.yml` and `.github/workflows/` to `CODEOWNERS` and require review, so an owner has to approve their own entry. For Kubernetes, `--strict` counts an acceptance only if its owner is the author of the commit. Git author names can be faked, so also require signed commits.
 - **Switch off an agent that is running.** It can fail the build and refuse new pods. Stopping a running pod and replacing keys are up to you.
 - **Know on its own that someone left.** You supply the list, for example from Okta, Entra or HR.
 - **See rights given inside the cluster.** It shows roles it finds in your files. A role added directly in the cluster is not seen.

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Soumya Sagiri
 # SPDX-License-Identifier: Apache-2.0
 # Source: https://github.com/soumyasagiri/delegrant
-"""Command line: scan, accept, handover, k8s, demo."""
+"""Command line: scan, accept, decline, status, handover, forget, k8s, demo."""
 from __future__ import annotations
 
 import argparse
@@ -17,9 +17,10 @@ from pathlib import Path
 import yaml
 
 from . import __version__
-from .check import RULES, accept, as_dict, currently_accepted, forget, load_people, norm, same_person, scan
-from .handover import accept_groups, keys_report, plan, report
+from .check import RULES, accept, as_dict, currently_accepted, decline, forget, gone, load_people, load_record, norm, same_person, scan
+from .handover import accept_groups, decline_groups, keys_report, plan, report
 from .k8s import PREFIX, UNSET, check_running, policy_yaml
+from .status import OPEN, status, status_text
 
 
 def text_report(agents, findings) -> str:
@@ -100,15 +101,50 @@ def cmd_scan(args) -> int:
 def cmd_accept(args) -> int:
     root = Path(args.path)
     today = dt.date.today().isoformat()
-    for agent in accept(root, args.agents, args.owner, today, args.until):
+    for agent in accept(root, args.agents, args.owner, today, args.until, args.without, args.reason or ""):
         print(f"{args.owner} accepted {agent.id}{f' until {args.until}' if args.until else ''}, which can:")
-        print("\n".join(f"  - {p}" for p in agent.powers) or "  (no declared powers)")
+        print("\n".join(f"  - {p}{'   (refused: remove it from the agent)' if p in args.without else ''}"
+                        for p in agent.powers) or "  (no declared powers)")
     print("Commit .delegrant.yml so the pipeline can check it.")
     return 0
 
 
+def outcome(done: list[tuple[str, str]]) -> str:
+    """What a refusal leads to, for these agents."""
+    owners = sorted({owner for _, owner in done if owner})
+    lines = ["", "What happens once .delegrant.yml is committed:"]
+    if owners:
+        lines.append(f"  Still on record as owner: {', '.join(owners)}. Nothing below applies while they are in charge.")
+    lines.append("  Pipeline     the check fails, so changes do not merge where the check is required")
+    if any(agent_id.startswith(PREFIX) for agent_id, _ in done):
+        lines.append("  Kubernetes   new starts are refused after the next policy refresh")
+    lines += ["  Running now  it keeps running until someone stops it",
+              "Next: name someone else, use a deputy with --until, or shut the agent down and delete its keys."]
+    return "\n".join(lines)
+
+
+def cmd_decline(args) -> int:
+    today = dt.date.today().isoformat()
+    people = load_people(Path(args.people)) if args.people else None
+    done = decline(Path(args.path), args.agents, args.owner, args.reason, today, people)
+    for agent_id, owner in done:
+        print(f"{args.owner} declined {agent_id}. " + (
+            f"{owner} is still on record as its owner." if owner else "It has no owner, so the check fails until it has one."))
+    print(outcome(done))
+    return 0
+
+
+def cmd_status(args) -> int:
+    people = load_people(Path(args.people)) if args.people else None
+    rows = status(Path(args.path), people, dt.date.today().isoformat(), args.claim_days)
+    print(json.dumps(rows, indent=2) if args.format == "json" else
+          status_text(rows, 10**9 if args.all else 20, args.format == "markdown"))
+    return int(args.check and any(r["state"] in OPEN for r in rows))
+
+
 def cmd_forget(args) -> int:
-    forget(Path(args.path), args.agents)
+    for line in forget(Path(args.path), args.agents):
+        print(f"This also removed a refusal. If the agent was only renamed, tell its next owner. {line}")
     print(f"Removed {len(args.agents)} from .delegrant.yml. Commit that file.")
     return 0
 
@@ -120,25 +156,38 @@ def cmd_handover(args) -> int:
     if args.keys and groups:
         print(keys_report(groups, args.leaver))
         return 0
+    if args.accept and args.decline:
+        raise ValueError("give --accept or --decline, not both at once")
+    if args.decline:
+        if not args.to:
+            raise ValueError("--decline needs --to, the person who was asked")
+        done = decline_groups(root, groups, args.decline, args.to, args.reason or "", dt.date.today().isoformat(), people)
+        print(f"{args.to} declined {len(done)} agents.")
+        print(outcome(done))
+        return 0
     if not args.accept:
-        print(report(groups, args.leaver, 10**9 if args.all else 5))
+        print(report(groups, args.leaver, 10**9 if args.all else 5, load_record(root)))
         if not groups:
             return 1
-        left = (people or {}).get(norm(args.leaver), ("", ""))[1] == "left"
+        left = gone((people or {}).get(norm(args.leaver)), dt.date.today().isoformat())
         print("\nThe check blocks all of these until someone accepts them." if left else
               f"\nNOT BLOCKED YET: list {args.leaver} as left in your people file and give it with --people.")
         if groups:
             print(f"\nTo accept some: delegrant handover {args.leaver} --to NAME --accept ID [ID ...]")
+            print("To refuse some, add --decline ID --reason TEXT instead of --accept.")
             print("For work that cannot wait, a deputy can accept it for a few days with --until YYYY-MM-DD.")
         return 0
     if not args.to:
         raise ValueError("--accept needs --to, the person taking over")
-    if norm(args.to) in same_person(args.leaver, people) or (people or {}).get(norm(args.to), ("", ""))[1] == "left":
+    if norm(args.to) in same_person(args.leaver, people) or ((people or {}).get(norm(args.to)) or ("", ""))[1] == "left":
         raise ValueError(f"{args.to} is leaving or has left, so they cannot take over")
-    done = accept_groups(root, groups, args.accept, args.to, dt.date.today().isoformat(), args.until)
+    done = accept_groups(root, groups, args.accept, args.to, dt.date.today().isoformat(), args.until,
+                         args.without, args.reason or "")
     left = sum(len(g.agents) for g in groups) - len(done)
     print(f"{args.to} accepted {len(done)} agents{f' until {args.until}' if args.until else ''}. "
           f"{left} still have no current owner.")
+    for power in args.without:
+        print(f"Refused: {power}. The check fails for the agents that have it until it is removed.")
     print("Commit .delegrant.yml so the pipeline and the cluster can check it.")
     return 0
 
@@ -241,7 +290,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--owner", required=True, help="GitHub handle, email or name")
     p.add_argument("--path", default=".")
     p.add_argument("--until", metavar="YYYY-MM-DD", help="make the acceptance temporary")
+    p.add_argument("--without", action="append", default=[], metavar="POWER",
+                   help="refuse this power and accept the rest; repeat for several")
+    p.add_argument("--reason", help="why; needed with --without")
     p.set_defaults(run=cmd_accept)
+    p = sub.add_parser("decline", help="record that someone was asked to take an agent and said no")
+    p.add_argument("agents", nargs="+", metavar="AGENT")
+    p.add_argument("--owner", required=True, help="the person who declines")
+    p.add_argument("--reason", required=True)
+    p.add_argument("--people", help="CSV, so that other names of the same person are recognised")
+    p.add_argument("--path", default=".")
+    p.set_defaults(run=cmd_decline)
+    p = sub.add_parser("status", help="what is accepted, refused, and still waiting for a decision")
+    p.add_argument("--people", help="CSV with person,status and optional aliases,since")
+    p.add_argument("--claim-days", type=int, default=14, metavar="N",
+                   help="after N days without an owner, advise shutting the agent down (default 14)")
+    p.add_argument("--format", choices=("text", "markdown", "json"), default="text")
+    p.add_argument("--check", action="store_true", help="exit with 1 if something needs a decision")
+    p.add_argument("--all", action="store_true", help="list every agent")
+    p.add_argument("--path", default=".")
+    p.set_defaults(run=cmd_status)
     p = sub.add_parser("forget", help="remove the record of an agent that no longer exists")
     p.add_argument("agents", nargs="+")
     p.add_argument("--path", default=".")
@@ -250,6 +318,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("leaver", help="GitHub handle, email or name of the person leaving")
     p.add_argument("--to", help="the person taking over")
     p.add_argument("--accept", nargs="+", metavar="ID", help="decisions to accept, from the list this command prints")
+    p.add_argument("--decline", nargs="+", metavar="ID", help="decisions that the person in --to refuses")
+    p.add_argument("--reason", help="why; needed when refusing")
+    p.add_argument("--without", action="append", default=[], metavar="POWER",
+                   help="with --accept: refuse this power and accept the rest")
     p.add_argument("--until", metavar="YYYY-MM-DD", help="make the acceptance temporary")
     p.add_argument("--people", help="CSV with person,status and optional aliases")
     p.add_argument("--keys", action="store_true", help="list the long-lived keys to replace, each one once")
@@ -279,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.run(args)
-    except (ValueError, OSError, yaml.YAMLError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, TypeError, AttributeError, KeyError, yaml.YAMLError, subprocess.SubprocessError) as exc:
         print(f"delegrant: {exc}", file=sys.stderr)
         return 2
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import yaml
 
-from .discover import Agent, discover, clean
+from .discover import Agent, clean, discover, seal
 
 RECORD = ".delegrant.yml"
 RULES = {
@@ -30,6 +30,7 @@ RULES = {
     "DG007": ("unreadable", "warning", "An agent file could not be read, so it was not checked"),
     "DG008": ("expired", "error", "A temporary acceptance has run out"),
     "DG010": ("not-found", "error", "An accepted agent can no longer be found"),
+    "DG011": ("declined", "error", "Someone was asked to take over and refused, and nobody else has accepted"),
     "DG009": ("accepted-by-other", "warning", "Someone other than the owner recorded the acceptance"),
 }
 
@@ -63,7 +64,22 @@ def load_record_text(text: str) -> dict:
         agents = {}
     if not isinstance(agents, dict) or not all(isinstance(v, dict) for v in agents.values()):
         raise ValueError(f"{RECORD} must have an 'agents' mapping")
+    for name, entry in agents.items():
+        if not isinstance(name, str):
+            raise ValueError(f"{RECORD}: the agent name {name} must be text")
+        lists = [entry.get(k) or [] for k in ("powers", "refused", "declined")]
+        if not all(isinstance(x, list) for x in lists) or not all(isinstance(d, dict) for d in lists[2]):
+            raise ValueError(f"{RECORD}: the entry for {clean(str(name))} is malformed")
+        if entry.get("until") and not is_date(str(entry["until"])):
+            raise ValueError(f"{RECORD}: until must be a date in the entry for {clean(str(name))}")
     return agents
+
+
+def is_date(text: str) -> bool:
+    try:
+        return bool(re.fullmatch(r"\d{4}-\d\d-\d\d", text)) and bool(dt.date.fromisoformat(text))
+    except ValueError:
+        return False
 
 
 def load_record(root: Path) -> dict:
@@ -79,8 +95,22 @@ def save_record(root: Path, agents: dict) -> None:
     (root / RECORD).write_text(text, encoding="utf-8")
 
 
-def load_people(path: Path) -> dict[str, tuple[str, str]]:
-    """CSV with person,status and an optional space-separated aliases column."""
+def gone(person: tuple | None, today: str, accepted_on: str = "") -> bool:
+    """True if this person no longer answers for what they accepted on that day.
+
+    Someone who changed role gives up what they accepted before, but can own agents in the new one.
+    """
+    if not person or person[2:] and person[2] > today:   # a date that has not come yet
+        return False
+    return person[1] == "left" or person[1] == "moved" and accepted_on < person[2]
+
+
+def how(person: tuple) -> str:
+    return "has left" if person[1] == "left" else "has changed role"
+
+
+def load_people(path: Path) -> dict[str, tuple[str, str, str]]:
+    """CSV with person,status and optional aliases (separated by spaces) and since (a date)."""
     people = {}
     with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
@@ -88,11 +118,15 @@ def load_people(path: Path) -> dict[str, tuple[str, str]]:
             raise ValueError(f"{path} needs a header row with person,status")
         for row in reader:
             status = (row.get("status") or "").strip().casefold()
-            if status not in ("active", "left"):
-                raise ValueError(f"{path} line {reader.line_num}: status must be active or left")
+            since = (row.get("since") or "").strip()
+            if status not in ("active", "left", "moved"):
+                raise ValueError(f"{path} line {reader.line_num}: status must be active, left or moved")
+            if since and not is_date(since) or status == "moved" and not since:
+                raise ValueError(f"{path} line {reader.line_num}: since must be a date such as 2027-01-31"
+                                 + (", and is needed for someone who moved" if status == "moved" else ""))
             person = (row.get("person") or "").strip()
             for name in [person, *(row.get("aliases") or "").split()]:
-                people[norm(name)] = (person, status)
+                people[norm(name)] = (person, status, since)
     return people
 
 
@@ -170,16 +204,30 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
     def add(rule: str, agent: str, path: str, message: str, fix: str) -> None:
         findings.append(Finding(rule, RULES[rule][1], agent, path, message, fix))
 
+    def check_refusals(agent: Agent, entry: dict) -> None:
+        for said in entry.get("declined") or []:
+            name = clean(str(said.get("by")))
+            if said.get("fingerprint") != refusal_mark(agent.id, said):
+                add("DG004", agent.id, RECORD, f"The refusal by {name} was edited by hand.", f"Ask {name} to decline again.")
+            by = authors.get(str(said.get("fingerprint")))
+            if by and not by & same_person(name, people):
+                add("DG009", agent.id, RECORD, f"It says {name} declined, but {sorted(by)[0]} recorded it.",
+                    f"Ask {name} to confirm.")
+
     for agent in agents:
         accept = f"delegrant accept {shlex.quote(agent.id)} --owner NAME"
+        decide = f"Name someone else, or a deputy with --until, or shut the agent down. To accept: {accept}"
         entry = record.get(agent.id)
         if not entry or not entry.get("owner"):
             who, email = changed.get(agent.path) or (None, "")
             hint = f" Last changed by {who}." if who else ""
+            check_refusals(agent, entry or {})
             left = (people or {}).get(norm(email)) or (people or {}).get(norm(who or ""))
-            if left and left[1] == "left":
+            if entry and entry.get("declined"):
+                add("DG011", agent.id, agent.path, f"{refusals(entry)} Nobody else has accepted it.", decide)
+            elif left and left[1] == "left" and gone(left, today):
                 add("DG001", agent.id, agent.path,
-                    f"No owner on record, and {who}, who last changed it, has left.", accept)
+                    f"No owner on record, and {who}, who last changed it, {how(left)}.", accept)
             else:
                 add("DG002", agent.id, agent.path, f"Nobody has accepted this agent.{hint}", accept)
             continue
@@ -189,8 +237,16 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
         on, until = str(entry.get("accepted_on", "")), str(entry.get("until", "") or "")
         renewed = str(entry.get("renewed", "") or "")
         status = (people or {}).get(norm(owner))
-        if status and status[1] == "left":
-            add("DG001", agent.id, agent.path, f"{owner} owns this agent and has left.", accept)
+        check_refusals(agent, entry)
+        ended = gone(status, today, on)
+        # Accepting again removes old refusals, so one by the owner, under any name, came after the acceptance.
+        gave_up = any(norm(d.get("by", "")) in same_person(owner, people) for d in entry.get("declined") or [])
+        if entry.get("declined") and (ended or gave_up or until and until < today):
+            why = (f"{owner} owns this agent and {how(status)}" if ended else f"{owner} gave it up" if gave_up
+                   else f"{owner} accepted this only until {until}")
+            add("DG011", agent.id, agent.path, f"{why}. {refusals(entry)}", decide)
+        elif ended:
+            add("DG001", agent.id, agent.path, f"{owner} owns this agent and {how(status)}.", accept)
         if entry.get("fingerprint") != fingerprint(agent.id, owner, on, accepted, until, renewed):
             add("DG004", agent.id, agent.path,
                 f"The record names {owner}, but it was edited without an acceptance.", accept)
@@ -200,7 +256,12 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
             change = "; ".join(filter(None, [
                 "added: " + ", ".join(gained) if gained else "",
                 "removed: " + ", ".join(lost) if lost else ""]))
-            add("DG003", agent.id, agent.path, f"Changed since {owner} accepted it ({change}).", accept)
+            refused = [str(p) for p in entry.get("refused") or []]
+            if gained and not lost and set(gained) <= set(refused):
+                add("DG003", agent.id, agent.path, f"{owner} refused some of its powers: {', '.join(gained)}. Reason: {entry.get('reason')}.",
+                    "Remove them from the agent. If nothing else changes, no new acceptance is needed after that.")
+            else:
+                add("DG003", agent.id, agent.path, f"Changed since {owner} accepted it ({change}).", accept)
         if until and until < today:
             add("DG008", agent.id, agent.path, f"{owner} accepted this only until {until}.", accept)
         by = authors.get(str(entry.get("fingerprint")))
@@ -225,7 +286,7 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
             if old.get(key) != record.get(key):
                 owner = (record.get(key) or {}).get("owner", "nobody")
                 add("DG006", key, RECORD, f"This pull request changes the acceptance (owner now: {owner}).",
-                    f"Ask {owner} to review this pull request.")
+                    f"Ask {owner if owner != 'nobody' else 'the last owner'} to review this pull request.")
     for path, reason in unreadable:
         add("DG007", path, path, f"May hold an agent, but was not checked: {reason}.",
             "Fix the file, or check it by hand.")
@@ -238,46 +299,103 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
     return agents, findings
 
 
-def accept(root: Path, ids: list[str], owner: str, today: str, until: str | None = None) -> list[Agent]:
+def _reason(text: str) -> str:
+    return seal(text.strip()).rstrip(".")[:300]
+
+
+def refusals(entry: dict) -> str:
+    return " ".join(clean(f"{d.get('by')} declined it on {d.get('on')}: {d.get('reason')}.") for d in entry["declined"])
+
+
+def refusal_mark(agent_id: str, said: dict) -> str:
+    """Binds who refused, when and why, and shows in Git who recorded it."""
+    body = json.dumps([agent_id, norm(said.get("by", "")), *(str(said.get(k, "")) for k in ("on", "reason", "id"))])
+    return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
+
+
+def _find(agents: list[Agent], ids: list[str]) -> list[str]:
+    """Agent names as given. A file path stands for every agent defined in that file."""
+    known = {a.id for a in agents}
+    ids = [x for i in ids for x in ([i] if i in known else [a.id for a in agents if a.path == i] or [i])]
+    missing = [i for i in ids if i not in known]
+    if missing:
+        raise ValueError(f"no such agent: {', '.join(missing)}. Run `delegrant scan` for the names.")
+    return ids
+
+
+def decline(root: Path, ids: list[str], person: str, reason: str, today: str,
+            people: dict | None = None) -> list[tuple[str, str]]:
+    """Record that someone was asked to answer for these agents and said no.
+
+    Returns each agent and the owner it still has. A refusal ends only the refuser's own acceptance.
+    """
+    reason = _reason(reason)
+    if not person.strip() or not reason:
+        raise ValueError("a refusal needs a name and a reason")
+    person = clean(person.strip())
+    me = same_person(person, people)
+    ids, record, result = _find(discover(root)[0], ids), load_record(root), []
+    for agent_id in ids:
+        entry = dict(record.get(agent_id) or {})
+        if norm(str(entry.get("owner", ""))) in me:   # giving back what they had accepted
+            entry = {"last_owner": entry["owner"], "declined": entry.get("declined") or []}
+        others = [d for d in entry.get("declined") or [] if norm(d.get("by", "")) not in me]
+        said = {"by": person, "on": today, "reason": reason, "id": secrets.token_hex(4)}
+        said["fingerprint"] = refusal_mark(agent_id, said)
+        record[agent_id] = {**entry, "declined": [*others, said]}
+        result.append((agent_id, str(entry.get("owner", ""))))
+    save_record(root, record)
+    return result
+
+
+def accept(root: Path, ids: list[str], owner: str, today: str, until: str | None = None,
+           without: list[str] = (), reason: str = "") -> list[Agent]:
     agents, _ = discover(root)
     by_id = {a.id: a for a in agents}
     if not owner.strip():
         raise ValueError("--owner cannot be empty")
-    # A file path stands for every agent defined in that file.
-    ids = [x for i in ids for x in ([i] if i in by_id else [a.id for a in agents if a.path == i] or [i])]
+    ids = _find(agents, ids)
+    unknown = [w for w in without if not any(w in by_id[i].powers for i in ids)]
+    if unknown:
+        raise ValueError(f"no such power: {', '.join(unknown)}. Copy it exactly as it is shown.")
     if until and not re.fullmatch(r"\d{4}-\d\d-\d\d", until):
         raise ValueError("--until must look like 2027-01-31")
     if until:
         dt.date.fromisoformat(until)   # raises ValueError if it is not a date
     if until and until <= today:
         raise ValueError("--until must be a later date")
-    missing = [i for i in ids if i not in by_id]
-    if missing:
-        raise ValueError(f"no such agent: {', '.join(missing)}. Run `delegrant scan` for the names.")
+    if without and not reason.strip():
+        raise ValueError("refusing a power needs a reason")
     record = load_record(root)
     for agent_id in ids:
-        powers = by_id[agent_id].powers
+        powers = [p for p in by_id[agent_id].powers if p not in without]
+        refused = [p for p in by_id[agent_id].powers if p in without]
         new = fingerprint(agent_id, owner, today, powers, until or "")
         # Accepting again must change the line, so that Git shows who did it this time.
         old = str((record.get(agent_id) or {}).get("fingerprint", ""))
         renewed = secrets.token_hex(4) if old == new or (record.get(agent_id) or {}).get("renewed") else ""
         record[agent_id] = {"owner": owner, "accepted_on": today, **({"until": until} if until else {}),
-                            "powers": powers, **({"renewed": renewed} if renewed else {}),
+                            "powers": powers, **({"refused": refused} if refused else {}),
+                            **({"reason": _reason(reason)} if reason.strip() and (refused or not without) else {}),
+                            **({"renewed": renewed} if renewed else {}),
                             "fingerprint": fingerprint(agent_id, owner, today, powers, until or "", renewed)}
     save_record(root, record)
     return [by_id[i] for i in ids]
 
 
-def forget(root: Path, ids: list[str]) -> None:
+def forget(root: Path, ids: list[str]) -> list[str]:
     """Drop agents that were removed. One that still exists cannot be forgotten, only accepted."""
-    record, present = load_record(root), {a.id for a in discover(root)[0]}
+    record, present, refused = load_record(root), {a.id for a in discover(root)[0]}, []
     for agent_id in ids:
         if agent_id not in record:
             raise ValueError(f"no such record: {agent_id}")
         if agent_id in present:
             raise ValueError(f"{agent_id} still exists")
+        if record[agent_id].get("declined"):
+            refused.append(f"{agent_id}: {refusals(record[agent_id])}")
         del record[agent_id]
     save_record(root, record)
+    return refused
 
 
 def end_of(until: str) -> str:
@@ -288,7 +406,7 @@ def end_of(until: str) -> str:
 def same_person(owner: str, people: dict | None) -> set[str]:
     """Every name, email and alias of this owner."""
     status = (people or {}).get(norm(owner))
-    return {norm(owner)} | {k for k, (p, _) in (people or {}).items() if status and p == status[0]}
+    return {norm(owner)} | {k for k, v in (people or {}).items() if status and v[0] == status[0]}
 
 
 def currently_accepted(root: Path, people: dict | None = None, now: float | None = None,
