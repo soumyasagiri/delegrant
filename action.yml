@@ -9,7 +9,7 @@ inputs:
     description: Folder to check
     default: "."
   people:
-    description: CSV file with person,status (active or left)
+    description: CSV file with person,status (active, left or moved) and optional aliases,since
     default: ""
   inactive-days:
     description: Warn when an owner has not committed for this many days. 0 turns it off
