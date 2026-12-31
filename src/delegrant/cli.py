@@ -1,13 +1,14 @@
 # SPDX-FileCopyrightText: 2026 Soumya Sagiri
 # SPDX-License-Identifier: Apache-2.0
 # Source: https://github.com/soumyasagiri/delegrant
-"""Command line: scan, accept, demo."""
+"""Command line: scan, accept, handover, k8s, demo."""
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,9 @@ from pathlib import Path
 import yaml
 
 from . import __version__
-from .check import RULES, accept, as_dict, load_people, scan
+from .check import RULES, accept, as_dict, currently_accepted, forget, load_people, norm, same_person, scan
+from .handover import accept_groups, keys_report, plan, report
+from .k8s import PREFIX, UNSET, check_running, policy_yaml
 
 
 def text_report(agents, findings) -> str:
@@ -97,11 +100,83 @@ def cmd_scan(args) -> int:
 def cmd_accept(args) -> int:
     root = Path(args.path)
     today = dt.date.today().isoformat()
-    for agent in accept(root, args.agents, args.owner, today):
-        print(f"{args.owner} accepted {agent.id}, which can:")
+    for agent in accept(root, args.agents, args.owner, today, args.until):
+        print(f"{args.owner} accepted {agent.id}{f' until {args.until}' if args.until else ''}, which can:")
         print("\n".join(f"  - {p}" for p in agent.powers) or "  (no declared powers)")
     print("Commit .delegrant.yml so the pipeline can check it.")
     return 0
+
+
+def cmd_forget(args) -> int:
+    forget(Path(args.path), args.agents)
+    print(f"Removed {len(args.agents)} from .delegrant.yml. Commit that file.")
+    return 0
+
+
+def cmd_handover(args) -> int:
+    root = Path(args.path)
+    people = load_people(Path(args.people)) if args.people else None
+    groups = plan(root, args.leaver, people)
+    if args.keys and groups:
+        print(keys_report(groups, args.leaver))
+        return 0
+    if not args.accept:
+        print(report(groups, args.leaver, 10**9 if args.all else 5))
+        if not groups:
+            return 1
+        left = (people or {}).get(norm(args.leaver), ("", ""))[1] == "left"
+        print("\nThe check blocks all of these until someone accepts them." if left else
+              f"\nNOT BLOCKED YET: list {args.leaver} as left in your people file and give it with --people.")
+        if groups:
+            print(f"\nTo accept some: delegrant handover {args.leaver} --to NAME --accept ID [ID ...]")
+            print("For work that cannot wait, a deputy can accept it for a few days with --until YYYY-MM-DD.")
+        return 0
+    if not args.to:
+        raise ValueError("--accept needs --to, the person taking over")
+    if norm(args.to) in same_person(args.leaver, people) or (people or {}).get(norm(args.to), ("", ""))[1] == "left":
+        raise ValueError(f"{args.to} is leaving or has left, so they cannot take over")
+    done = accept_groups(root, groups, args.accept, args.to, dt.date.today().isoformat(), args.until)
+    left = sum(len(g.agents) for g in groups) - len(done)
+    print(f"{args.to} accepted {len(done)} agents{f' until {args.until}' if args.until else ''}. "
+          f"{left} still have no current owner.")
+    print("Commit .delegrant.yml so the pipeline and the cluster can check it.")
+    return 0
+
+
+def cmd_k8s(args) -> int:
+    people = load_people(Path(args.people)) if args.people else None
+    accepted: dict[str, list[str]] = {}
+    for path in args.path or ["."]:
+        for agent_id, powers in currently_accepted(Path(path), people, strict=args.strict, exact=args.what == "policy",
+                                                 export=args.export_command).items():
+            written = agent_id
+            if agent_id.startswith(UNSET):
+                if not args.namespace:
+                    print(f"delegrant: skipped {agent_id}: its file names no namespace. Add --namespace NAME.",
+                          file=sys.stderr)
+                    continue
+                agent_id = f"{PREFIX}{args.namespace}/{agent_id[len(UNSET):]}"
+            if any(p.startswith("hidden ") for p in powers):
+                print(f"delegrant: left out {agent_id}, so its new pods will be refused: its command or storage seems to "
+                      "hold a secret, which would be copied into the policy. Move it to a Kubernetes Secret, or use "
+                      f"--export-command {shlex.quote(written)} if it is not a secret.", file=sys.stderr)
+                continue
+            if agent_id in accepted:
+                raise ValueError(f"{agent_id} is accepted in more than one repository; keep it in one")
+            accepted[agent_id] = powers
+    if args.what == "policy":
+        fresh = ""
+        if args.refresh_hours:
+            end = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=args.refresh_hours)
+            fresh = end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        print(policy_yaml(accepted, "Warn" if args.warn_only else "Deny", fresh,
+                          args.allow_image, args.not_agent), end="")
+        return 0
+    problems = check_running(sys.stdin.read(), accepted, args.allow_image, args.not_agent)
+    for name, why in problems:
+        print(f"ERROR   {name}\n        {why}")
+    print(f"Running pods with no current acceptance: {len(problems)}.")
+    return int(bool(problems))
 
 
 DEMO_MCP = {"mcpServers": {
@@ -130,6 +205,20 @@ def cmd_demo(_args) -> int:
         show("3. Someone just types Sam's name over Maya's. Sam never agreed.")
         accept(root, [".mcp.json#payments"], "sam", "2026-02-01")
         show("4. Sam reviews its powers and accepts.")
+
+        jobs = [("invoice-reader", "Read, Grep"), ("ticket-writer", "Read, Write"), ("supplier-payments", "Read, pay_invoice"),
+                ("report-mailer", "Read, send_email"), ("build-helper", "Read, Bash")]
+        folder = root / ".claude" / "agents"
+        folder.mkdir(parents=True)
+        for i in range(200):
+            name, tools = jobs[i % len(jobs)]
+            (folder / f"{name}-{i // len(jobs) + 1}.md").write_text(f"---\nname: {name}\ntools: {tools}\n---\n",
+                                                                    encoding="utf-8")
+        accept(root, [a.id for a in scan(root, None, 0)[0] if a.path.startswith(".claude")], "maya", "2026-01-15")
+        groups = plan(root, "maya")
+        print(f"\n=== 5. Maya also left {sum(len(g.agents) for g in groups)} helpers. Sam gets {len(groups)} decisions.\n")
+        for g in groups:
+            print(f"  [{g.id}] {len(g.agents):>3} agents that can: {'; '.join(g.risks) or 'only read'}")
     return 0
 
 
@@ -151,7 +240,40 @@ def main(argv: list[str] | None = None) -> int:
                    help="agent name from `delegrant scan`, or a file to accept every agent in it")
     p.add_argument("--owner", required=True, help="GitHub handle, email or name")
     p.add_argument("--path", default=".")
+    p.add_argument("--until", metavar="YYYY-MM-DD", help="make the acceptance temporary")
     p.set_defaults(run=cmd_accept)
+    p = sub.add_parser("forget", help="remove the record of an agent that no longer exists")
+    p.add_argument("agents", nargs="+")
+    p.add_argument("--path", default=".")
+    p.set_defaults(run=cmd_forget)
+    p = sub.add_parser("handover", help="someone is leaving: turn their agents into a few decisions")
+    p.add_argument("leaver", help="GitHub handle, email or name of the person leaving")
+    p.add_argument("--to", help="the person taking over")
+    p.add_argument("--accept", nargs="+", metavar="ID", help="decisions to accept, from the list this command prints")
+    p.add_argument("--until", metavar="YYYY-MM-DD", help="make the acceptance temporary")
+    p.add_argument("--people", help="CSV with person,status and optional aliases")
+    p.add_argument("--keys", action="store_true", help="list the long-lived keys to replace, each one once")
+    p.add_argument("--all", action="store_true", help="list every agent")
+    p.add_argument("--path", default=".")
+    p.set_defaults(run=cmd_handover)
+    p = sub.add_parser("k8s", help="Kubernetes: write the cluster policy, or check running pods")
+    p.add_argument("what", choices=("policy", "check"),
+                   help="policy prints YAML for kubectl apply; check reads `kubectl get pods -A -o json`")
+    p.add_argument("--people", help="CSV with person,status and optional aliases")
+    p.add_argument("--warn-only", action="store_true", help="policy: warn instead of blocking")
+    p.add_argument("--strict", action="store_true",
+                   help="count an acceptance only if its owner is the author of the commit that recorded it")
+    p.add_argument("--namespace", help="where files that name no namespace are deployed")
+    p.add_argument("--allow-image", action="append", default=[], metavar="IMAGE",
+                   help="a shared helper image your platform adds to pods, such as a proxy; repeat for several")
+    p.add_argument("--not-agent", action="append", default=[], metavar="NAMESPACE/ACCOUNT",
+                   help="an ordinary workload in an enforced namespace; repeat for several")
+    p.add_argument("--export-command", action="append", default=[], metavar="AGENT",
+                   help="policy: include this agent although its command looks as if it holds a secret")
+    p.add_argument("--refresh-hours", type=int, default=0, metavar="N",
+                   help="policy: refuse new agents if this policy is not refreshed within N hours")
+    p.add_argument("--path", action="append", help="a repository checkout; repeat for several (default: here)")
+    p.set_defaults(run=cmd_k8s)
     p = sub.add_parser("demo", help="show a 10-second example")
     p.set_defaults(run=cmd_demo)
     args = parser.parse_args(argv)

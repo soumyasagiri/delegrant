@@ -8,13 +8,16 @@ import csv
 import datetime as dt
 import hashlib
 import json
+import re
+import secrets
+import shlex
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import yaml
 
-from .discover import Agent, discover
+from .discover import Agent, discover, clean
 
 RECORD = ".delegrant.yml"
 RULES = {
@@ -25,6 +28,9 @@ RULES = {
     "DG005": ("owner-inactive", "warning", "The owner has not committed here recently"),
     "DG006": ("record-changed", "warning", "This pull request changes who accepted an agent"),
     "DG007": ("unreadable", "warning", "An agent file could not be read, so it was not checked"),
+    "DG008": ("expired", "error", "A temporary acceptance has run out"),
+    "DG010": ("not-found", "error", "An accepted agent can no longer be found"),
+    "DG009": ("accepted-by-other", "warning", "Someone other than the owner recorded the acceptance"),
 }
 
 
@@ -38,9 +44,11 @@ class Finding:
     fix: str
 
 
-def fingerprint(agent_id: str, owner: str, accepted_on: str, powers: list[str]) -> str:
-    """Bind the owner, the date and the powers, so none can change alone."""
-    body = json.dumps([agent_id, norm(owner), accepted_on, sorted(powers)], separators=(",", ":"))
+def fingerprint(agent_id: str, owner: str, accepted_on: str, powers: list[str], until: str = "",
+                renewed: str = "") -> str:
+    """Bind the owner, the dates and the powers, so none can change alone."""
+    fields = [agent_id, norm(owner), accepted_on, sorted(powers)] + ([until] if until or renewed else []) + ([renewed] if renewed else [])
+    body = json.dumps(fields, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -101,7 +109,9 @@ def last_seen(root: Path) -> dict[str, int] | None:
     if (_git(root, "rev-parse", "--is-shallow-repository") or "true").strip() != "false":
         return None
     seen: dict[str, int] = {}
-    for line in (_git(root, "log", "--format=%at%x00%ae%x00%an") or "").splitlines():
+    for line in (_git(root, "log", "--format=%at%x00%ae%x00%an") or "").split("\n"):
+        if line.count("\0") != 2:
+            continue
         when, email, name = line.split("\0")
         keys = {norm(email), norm(name)}
         if email.endswith("@users.noreply.github.com"):
@@ -111,13 +121,38 @@ def last_seen(root: Path) -> dict[str, int] | None:
     return seen
 
 
-def last_changed_by(root: Path, path: str) -> tuple[str, str] | None:
-    """Name and email of the last person, not bot, to change a file."""
-    for line in (_git(root, "log", "-20", "--format=%an%x00%ae", "--", path) or "").splitlines():
-        name, email = line.split("\0")
-        if "[bot]" not in name + email and email not in ("noreply@github.com", "actions@github.com"):
-            return name, email
-    return None
+def last_changed_by(root: Path) -> dict[str, tuple[str, str]]:
+    """For every file, the name and email of the last person, not bot, to change it."""
+    out = _git(root, "-c", "core.quotePath=false", "log", "--relative", "--name-only", "--format=%x01%an%x00%ae")
+    result: dict[str, tuple[str, str]] = {}
+    who: tuple[str, str] | None = None
+    for line in (out or "").split("\n"):
+        if line.startswith("\1") and line.count("\0") == 1:
+            name, email = line[1:].split("\0")
+            bot = "[bot]" in name + email or email in ("noreply@github.com", "actions@github.com")
+            who = None if bot else (clean(name), clean(email))
+        elif line and who:
+            result.setdefault(line, who)
+    return result
+
+
+def recorded_by(root: Path) -> dict[str, set[str]]:
+    """Who committed each fingerprint in the record: fingerprint to author names and emails."""
+    out = _git(root, "blame", "--line-porcelain", "HEAD", "--", RECORD)
+    lines, commit = {}, ""
+    for line in (out or "").split("\n"):
+        if re.match(r"[0-9a-f]{40,64} \d+ \d+", line):
+            commit = line.split(" ")[0]
+        elif line.startswith("\t") and "fingerprint: sha256:" in line:
+            lines[line.split("fingerprint: ")[1].strip()] = commit
+    who: dict[str, set[str]] = {}
+    for commit in set(lines.values()):
+        # %an and %ae are the author as committed. Names from .mailmap, which anyone can edit, are not used.
+        name, _, email = (_git(root, "show", "-s", "--format=%an%x00%ae", commit) or "").rstrip("\n").partition("\0")
+        who[commit] = {norm(name), norm(email)} - {""}
+        if email.endswith("@users.noreply.github.com"):
+            who[commit].add(norm(email.split("@")[0].split("+")[-1]))
+    return {mark: who[commit] for mark, commit in lines.items()}
 
 
 def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
@@ -126,16 +161,20 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
     record = load_record(root)
     seen = last_seen(root) if inactive_days else None
     now = now if now is not None else dt.datetime.now(dt.timezone.utc).timestamp()
+    today = dt.datetime.fromtimestamp(now, dt.timezone.utc).date().isoformat()
+    authors = recorded_by(root) if seen is not None and record else {}
     findings: list[Finding] = []
+    present = {a.id for a in agents}
+    changed = last_changed_by(root) if any(not (record.get(a.id) or {}).get("owner") for a in agents) else {}
 
     def add(rule: str, agent: str, path: str, message: str, fix: str) -> None:
         findings.append(Finding(rule, RULES[rule][1], agent, path, message, fix))
 
     for agent in agents:
-        accept = f"delegrant accept '{agent.id}' --owner NAME"
+        accept = f"delegrant accept {shlex.quote(agent.id)} --owner NAME"
         entry = record.get(agent.id)
         if not entry or not entry.get("owner"):
-            who, email = last_changed_by(root, agent.path) or (None, "")
+            who, email = changed.get(agent.path) or (None, "")
             hint = f" Last changed by {who}." if who else ""
             left = (people or {}).get(norm(email)) or (people or {}).get(norm(who or ""))
             if left and left[1] == "left":
@@ -147,11 +186,12 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
 
         owner = str(entry["owner"])
         accepted = [str(p) for p in entry.get("powers") or []]
-        on = str(entry.get("accepted_on", ""))
+        on, until = str(entry.get("accepted_on", "")), str(entry.get("until", "") or "")
+        renewed = str(entry.get("renewed", "") or "")
         status = (people or {}).get(norm(owner))
         if status and status[1] == "left":
             add("DG001", agent.id, agent.path, f"{owner} owns this agent and has left.", accept)
-        if entry.get("fingerprint") != fingerprint(agent.id, owner, on, accepted):
+        if entry.get("fingerprint") != fingerprint(agent.id, owner, on, accepted, until, renewed):
             add("DG004", agent.id, agent.path,
                 f"The record names {owner}, but it was edited without an acceptance.", accept)
         elif sorted(accepted) != agent.powers:
@@ -161,6 +201,13 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
                 "added: " + ", ".join(gained) if gained else "",
                 "removed: " + ", ".join(lost) if lost else ""]))
             add("DG003", agent.id, agent.path, f"Changed since {owner} accepted it ({change}).", accept)
+        if until and until < today:
+            add("DG008", agent.id, agent.path, f"{owner} accepted this only until {until}.", accept)
+        by = authors.get(str(entry.get("fingerprint")))
+        known = status or (seen or {}).get(norm(owner)) is not None
+        if by and known and not by & same_person(owner, people):
+            add("DG009", agent.id, RECORD, f"The acceptance names {owner}, but {sorted(by)[0]} recorded it.",
+                f"Ask {owner} to run the accept command and commit it.")
         if seen is not None and not status:
             when = seen.get(norm(owner))
             if when is not None and now - when > inactive_days * 86400:
@@ -172,7 +219,7 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
         merge_base = (_git(root, "merge-base", base, "HEAD") or "").strip()
         if not merge_base:
             raise ValueError(f"cannot compare with {base}; check out full history (fetch-depth: 0)")
-        old_text = _git(root, "show", f"{merge_base}:{RECORD}")
+        old_text = _git(root, "show", f"{merge_base}:./{RECORD}")
         old = load_record_text(old_text) if old_text else {}
         for key in sorted(set(old) | set(record)):
             if old.get(key) != record.get(key):
@@ -180,29 +227,94 @@ def scan(root: Path, people: dict | None = None, inactive_days: int = 90,
                 add("DG006", key, RECORD, f"This pull request changes the acceptance (owner now: {owner}).",
                     f"Ask {owner} to review this pull request.")
     for path, reason in unreadable:
-        add("DG007", path, path, f"Could not be read ({reason}).", "Fix the file's syntax.")
+        add("DG007", path, path, f"May hold an agent, but was not checked: {reason}.",
+            "Fix the file, or check it by hand.")
+    for key in sorted(set(record) - present):
+        # It may have been removed, renamed, or changed so that it is no longer recognised.
+        add("DG010", key, RECORD, "Accepted, but no longer found. It may still run in a form that is not recognised.",
+            f"If it was removed or renamed, run: delegrant forget {shlex.quote(key)}. Then accept the new name.")
     order = {"error": 0, "warning": 1}
     findings.sort(key=lambda f: (order[f.level], f.path, f.agent, f.rule))
     return agents, findings
 
 
-def accept(root: Path, ids: list[str], owner: str, today: str) -> list[Agent]:
+def accept(root: Path, ids: list[str], owner: str, today: str, until: str | None = None) -> list[Agent]:
     agents, _ = discover(root)
     by_id = {a.id: a for a in agents}
     if not owner.strip():
         raise ValueError("--owner cannot be empty")
     # A file path stands for every agent defined in that file.
     ids = [x for i in ids for x in ([i] if i in by_id else [a.id for a in agents if a.path == i] or [i])]
+    if until and not re.fullmatch(r"\d{4}-\d\d-\d\d", until):
+        raise ValueError("--until must look like 2027-01-31")
+    if until:
+        dt.date.fromisoformat(until)   # raises ValueError if it is not a date
+    if until and until <= today:
+        raise ValueError("--until must be a later date")
     missing = [i for i in ids if i not in by_id]
     if missing:
         raise ValueError(f"no such agent: {', '.join(missing)}. Run `delegrant scan` for the names.")
     record = load_record(root)
     for agent_id in ids:
         powers = by_id[agent_id].powers
-        record[agent_id] = {"owner": owner, "accepted_on": today, "powers": powers,
-                            "fingerprint": fingerprint(agent_id, owner, today, powers)}
+        new = fingerprint(agent_id, owner, today, powers, until or "")
+        # Accepting again must change the line, so that Git shows who did it this time.
+        old = str((record.get(agent_id) or {}).get("fingerprint", ""))
+        renewed = secrets.token_hex(4) if old == new or (record.get(agent_id) or {}).get("renewed") else ""
+        record[agent_id] = {"owner": owner, "accepted_on": today, **({"until": until} if until else {}),
+                            "powers": powers, **({"renewed": renewed} if renewed else {}),
+                            "fingerprint": fingerprint(agent_id, owner, today, powers, until or "", renewed)}
     save_record(root, record)
     return [by_id[i] for i in ids]
+
+
+def forget(root: Path, ids: list[str]) -> None:
+    """Drop agents that were removed. One that still exists cannot be forgotten, only accepted."""
+    record, present = load_record(root), {a.id for a in discover(root)[0]}
+    for agent_id in ids:
+        if agent_id not in record:
+            raise ValueError(f"no such record: {agent_id}")
+        if agent_id in present:
+            raise ValueError(f"{agent_id} still exists")
+        del record[agent_id]
+    save_record(root, record)
+
+
+def end_of(until: str) -> str:
+    """The moment a temporary acceptance stops counting: the end of its last day, UTC."""
+    return (dt.date.fromisoformat(until) + dt.timedelta(days=1)).isoformat() + "T00:00:00Z"
+
+
+def same_person(owner: str, people: dict | None) -> set[str]:
+    """Every name, email and alias of this owner."""
+    status = (people or {}).get(norm(owner))
+    return {norm(owner)} | {k for k, (p, _) in (people or {}).items() if status and p == status[0]}
+
+
+def currently_accepted(root: Path, people: dict | None = None, now: float | None = None,
+                       strict: bool = False, exact: bool = False, export: list[str] = ()) -> dict[str, list[str]]:
+    """Agents with no error against them, and the powers their owner accepted.
+
+    A temporary acceptance also carries an "until" line, which the cluster checks by itself.
+    With strict, an acceptance counts only if its owner is the author of the commit that recorded it.
+    With exact, commands are given in full, the way the cluster has to compare them.
+    """
+    if not (root / RECORD).is_file():
+        raise ValueError(f"no {RECORD} in {root}. Is the path right? Nothing was written.")
+    agents, findings = scan(root, people, 0, None, now)
+    blocked = {f.agent for f in findings if f.level == "error"}
+    if strict:
+        if (_git(root, "rev-parse", "--is-shallow-repository") or "true").strip() != "false":
+            raise ValueError("--strict needs the full Git history (fetch-depth: 0)")
+        authors = recorded_by(root)
+        blocked |= {k for k, v in load_record(root).items() if not
+                    authors.get(str(v.get("fingerprint")), set()) & same_person(str(v.get("owner", "")), people)}
+    full = {a.id: {k: "hidden " + k if secret and a.id not in export else raw for k, (raw, secret) in a.exact.items()}
+            for a in agents} if exact else {}
+    present = {a.id for a in agents}
+    return {k: [full.get(k, {}).get(str(p), str(p)) for p in v.get("powers") or []] + ([f"until {end_of(str(v['until']))}"] if v.get("until") else [])
+            for k, v in load_record(root).items()
+            if k in present and k not in blocked and v.get("owner")}
 
 
 def as_dict(agents: list[Agent], findings: list[Finding]) -> dict:
