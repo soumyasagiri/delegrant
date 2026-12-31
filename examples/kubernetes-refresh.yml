@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Soumya Sagiri
+# SPDX-License-Identifier: Apache-2.0
+# Copy to .github/workflows/. Every hour it tells the cluster who still owns which agent.
+# If this job stops running, the cluster refuses new agents after 6 hours instead of trusting an old list.
+name: Refresh agent ownership
+on:
+  schedule: [{cron: "17 * * * *"}]
+  push: {branches: [main], paths: [.delegrant.yml]}
+permissions: {contents: read}
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install git+https://github.com/soumyasagiri/delegrant
+      # Replace this step with your own export from Okta, Entra or HR. Columns: person,status,aliases
+      - run: cp people.csv /tmp/people.csv
+      # Sign in to your cluster here. The account needs to manage validatingadmissionpolicies,
+      # their bindings, and ConfigMaps in the delegrant-system namespace.
+      - run: |
+          set -euo pipefail
+          delegrant k8s policy --people /tmp/people.csv --strict --refresh-hours 6 > policy.yaml
+          kubectl apply -f policy.yaml
+          kubectl get pods -A -l delegrant-agent=true -o json | delegrant k8s check --people /tmp/people.csv --strict
